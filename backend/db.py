@@ -25,9 +25,10 @@ PRODUCT_META = {
 
 def connect() -> sqlite3.Connection:
     DATA.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=5)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -117,6 +118,7 @@ CREATE TABLE IF NOT EXISTS timelock_queue(
   status TEXT NOT NULL,
   eta_at REAL NOT NULL,
   queued_at REAL NOT NULL,
+  ready_at REAL,
   executed_at REAL,
   note TEXT NOT NULL DEFAULT ''
 );
@@ -344,7 +346,16 @@ def seed(conn: sqlite3.Connection) -> None:
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         seed(conn)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """旧库平滑补列：时锁就绪时刻双戳（eta_at / ready_at）。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(timelock_queue)").fetchall()}
+    if "ready_at" not in cols:
+        conn.execute("ALTER TABLE timelock_queue ADD COLUMN ready_at REAL")
+        conn.commit()
 
 
 def row_to_dict(row: sqlite3.Row | None):

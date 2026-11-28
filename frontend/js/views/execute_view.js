@@ -12,9 +12,10 @@ window.VSExecute = {
     <div class="msg err" v-if="err">{{ err }}</div>
     <div class="panel">
       <h2>执行到期提案</h2>
+      <p class="msg">到期就绪闸：仅当时锁条目正式态为 ready 且墙钟≥ETA 方可落正式回执；未到期一律拒写，无影子就绪。</p>
       <div class="form-row">
         <div class="field"><label>回执号</label><input v-model="form.code" /></div>
-        <div class="field"><label>时锁条目 ID（ready）</label><input type="number" v-model.number="form.queue_id" /></div>
+        <div class="field"><label>时锁条目 ID（正式 ready 且已到期）</label><input type="number" v-model.number="form.queue_id" /></div>
       </div>
       <button class="btn" @click="run">写入正式执行回执</button>
     </div>

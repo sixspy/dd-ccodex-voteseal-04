@@ -39,3 +39,30 @@ def timeline(limit: int = 50, user=Depends(current_user)):
         merged = audits + receipts + vetoes
         merged.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
         return merged[:limit]
+
+
+@router.get("/timelock-ready-ledger")
+def timelock_ready_ledger(user=Depends(current_user)):
+    """就绪闸账实：时锁册与审计册跨表联查，ETA/就绪双戳与同票痕对账。"""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT q.id, q.code, q.status, q.eta_at, q.queued_at, q.ready_at, "
+            "SUM(CASE WHEN a.action='timelock.ready' THEN 1 ELSE 0 END) AS ready_traces, "
+            "SUM(CASE WHEN a.action='timelock.ready.reject' THEN 1 ELSE 0 END) AS reject_traces, "
+            "SUM(CASE WHEN a.action='timelock.ready.conflict' THEN 1 ELSE 0 END) AS conflict_traces "
+            "FROM timelock_queue q LEFT JOIN audit_logs a ON a.target=q.code "
+            "GROUP BY q.id ORDER BY q.id DESC"
+        ).fetchall()
+        ledger = []
+        for r in rows:
+            item = dict(r)
+            # 账实规则：正式 ready 必有且仅有一条同票 ready 痕；未到期不得为 ready
+            item["account_consistent"] = (
+                (r["status"] != "ready" or r["ready_traces"] == 1)
+                and (
+                    r["status"] != "ready"
+                    or (r["ready_at"] is not None and r["ready_at"] >= r["eta_at"])
+                )
+            )
+            ledger.append(item)
+        return ledger

@@ -73,14 +73,82 @@ def enqueue(body: QueueIn, user=Depends(require_roles("admin", "delegate"))):
 
 @router.post("/{queue_id}/mark-ready")
 def mark_ready(queue_id: int, user=Depends(require_roles("admin", "delegate"))):
+    """到期就绪闸（voteseal-04 甲路径）。
+
+    - 时锁到期互斥：key=timelock-ready:{queue_id}，双会话抢锁恰一胜，败方只留痕。
+    - 未到期整笔拒写：正式时锁仍 queued，另开 timelock.ready.reject 拒写痕。
+    - 到期校验与就绪态同册同票：ETA 校验、status 翻转、ready_at、审计一次 commit。
+    """
+    key = f"timelock-ready:{queue_id}"
     with connect() as conn:
-        row = conn.execute("SELECT * FROM timelock_queue WHERE id=?", (queue_id,)).fetchone()
-        assert_queue_status(row, "queued")
-        if time.time() < row["eta_at"]:
-            raise HTTPException(409, "时锁未到期")
-        conn.execute("UPDATE timelock_queue SET status='ready' WHERE id=?", (queue_id,))
-        audit(conn, user["username"], "timelock.ready", row["code"], "到期可执行")
-        conn.commit()
+        head = conn.execute(
+            "SELECT code FROM timelock_queue WHERE id=?", (queue_id,)
+        ).fetchone()
+        if not head:
+            raise HTTPException(404, "时锁条目不存在")
+        if not try_acquire(conn, key, user["username"], "timelock-ready"):
+            holder = conn.execute(
+                "SELECT holder FROM resource_locks WHERE resource_key=?", (key,)
+            ).fetchone()
+            audit(
+                conn,
+                user["username"],
+                "timelock.ready.conflict",
+                head["code"],
+                f"争用落败，占用者={holder['holder'] if holder else '未知'}",
+            )
+            conn.commit()
+            raise HTTPException(409, "时锁到期互斥争用中，本会话落败")
+        try:
+            row = conn.execute(
+                "SELECT * FROM timelock_queue WHERE id=?", (queue_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, "时锁条目不存在")
+            if row["status"] != "queued":
+                if row["status"] == "ready":
+                    # 争用落败的第二种形态：锁未撞上，但他会话已抢先把条目升 ready
+                    audit(
+                        conn,
+                        user["username"],
+                        "timelock.ready.conflict",
+                        row["code"],
+                        "争用落败，他会话已抢先标为可执行",
+                    )
+                    conn.commit()
+                    raise HTTPException(409, "时锁到期互斥争用中，本会话落败")
+                raise HTTPException(
+                    409,
+                    f"时锁状态不允许：当前={row['status']} 允许=('queued',)",
+                )
+            now = time.time()
+            if now < row["eta_at"]:
+                # 提前就绪：整笔拒写，正式状态零改，仅落拒写痕
+                audit(
+                    conn,
+                    user["username"],
+                    "timelock.ready.reject",
+                    row["code"],
+                    f"ETA 未到拒写 eta={row['eta_at']} now={now}",
+                )
+                conn.commit()
+                raise HTTPException(409, "时锁未到期，禁止标为可执行")
+            # 同票：状态、就绪时刻、正式审计在同一事务落库
+            conn.execute(
+                "UPDATE timelock_queue SET status='ready', ready_at=? WHERE id=?",
+                (now, queue_id),
+            )
+            audit(
+                conn,
+                user["username"],
+                "timelock.ready",
+                row["code"],
+                f"到期可执行 eta={row['eta_at']} ready_at={now}",
+            )
+            conn.commit()
+        finally:
+            release(conn, key, user["username"])
+            conn.commit()
         return get_queue(queue_id, user)
 
 

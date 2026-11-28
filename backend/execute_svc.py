@@ -38,6 +38,18 @@ def execute(body: ExecuteIn, user=Depends(require_roles("admin", "delegate"))):
         try:
             q = conn.execute("SELECT * FROM timelock_queue WHERE id=?", (body.queue_id,)).fetchone()
             assert_queue_status(q, "ready")
+            # 到期硬闸（voteseal-04）：执行服务独立复核墙钟≥ETA，
+            # 不迷信队列 ready 信号，未到期一律 425 过早，禁止假绿落回执。
+            if time.time() < q["eta_at"]:
+                audit(
+                    conn,
+                    user["username"],
+                    "execute.eta.reject",
+                    q["code"],
+                    f"未到期拦截执行 eta={q['eta_at']}",
+                )
+                conn.commit()
+                raise HTTPException(425, "时锁未到期，禁止执行回执落账")
             prop = conn.execute("SELECT * FROM proposals WHERE id=?", (q["proposal_id"],)).fetchone()
             assert_proposal_status(prop, "queued")
             if conn.execute(
